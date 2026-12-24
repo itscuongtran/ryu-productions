@@ -139,7 +139,7 @@ h1,h2,h3{font-family:var(--display);font-weight:800;line-height:1.04;letter-spac
 .cue.gone{display:none}
 .ring{position:absolute;right:28px;bottom:26px;width:34px;height:34px;color:var(--paper);transform:rotate(-90deg);opacity:.9;transition:opacity .6s var(--ease)}
 .ring circle{transition:stroke-dashoffset .15s linear}
-.stage.video-ready .ring,.stage.video-failed .ring{opacity:0}
+.stage.video-loaded .ring,.stage.video-failed .ring{opacity:0}
 .chev{position:absolute;right:28px;bottom:26px;width:34px;height:34px;color:var(--paper);opacity:.9}
 /* static hero */
 .static-hero{display:none}
@@ -615,10 +615,17 @@ const IS_MAC = /Mac/.test(navigator.platform || '') || (navigator.userAgentData 
 const HDR_OK = HDR_FORCE === '1' || (HDR_FORCE !== '0'
   && (matchMedia('(dynamic-range: high)').matches || IS_MAC)
   && document.createElement('video').canPlayType('video/mp4; codecs="hvc1.2.4.L123.B0"') !== '');
-const VIDEO_URL = HDR_OK ? 'assets/hero-scrub-hdr.mp4' : 'assets/hero-scrub.mp4';
+const VIDEO_URL = HDR_OK ? 'assets/hero-scrub-hdr-frag.mp4' : 'assets/hero-scrub-frag.mp4';
+const VIDEO_MIME = HDR_OK ? 'video/mp4; codecs="hvc1.2.4.L120.B0"' : 'video/mp4; codecs="avc1.640028"';
+const VIDEO_DUR = 53.72;  // both films run this long; lets the scrub map scroll to time before the download finishes
+// Progressive loading: the film is fragmented MP4 streamed into a MediaSource, so the first frame shows after a few
+// hundred KB and the scrubbable range grows as bytes arrive. Browsers without MediaSource for this codec get the
+// old path (whole file, then play).
+const MSE_OK = 'MediaSource' in window && MediaSource.isTypeSupported(VIDEO_MIME);
 const VIDEO_END = 0.9;   // fraction of the scroll at which the film reaches its last frame (below 1 holds the last frame)
-const videoTime = p => Math.min(1, p / VIDEO_END) * (video.duration || 0);
-const VIDEO_BYTES = HDR_OK ? 35766083 : 34808135;
+const dur = () => (isFinite(video.duration) && video.duration > 0) ? video.duration : VIDEO_DUR;
+const videoTime = p => Math.min(1, p / VIDEO_END) * dur();
+const VIDEO_BYTES = HDR_OK ? 35770335 : 34819646;
 const bands = bandEls.map(b => ({ el: b, a: +b.dataset.a, b: +b.dataset.b, ramp: b.dataset.ramp ? +b.dataset.ramp : null, op: -1, k: -1 }));
 let target = 0, shown = 0, rafId = null, lastTick = 0, heroOnScreen = true, scrubOn = false, heroInit = false;
 let loadK = 0, loadStart = 0, cueGone = false;
@@ -626,7 +633,16 @@ let loadK = 0, loadStart = 0, cueGone = false;
 function heroProgress(){ const range = hero.offsetHeight - innerHeight; return range > 0 ? clamp(scrollY / range, 0, 1) : 0; }
 
 let seekBusy = false, pendingTime = null;
-function requestSeek(t){ if (!video.duration) return; if (seekBusy) { pendingTime = t; return; } seekBusy = true; video.currentTime = t; }
+// Only frames that have arrived can be shown: a seek past the buffered end would stall, so it is clamped to what is
+// here, and every new fragment re-issues the seek so the picture catches up with the scroll.
+function bufferedEnd(){ const b = video.buffered; return b.length ? b.end(b.length - 1) : 0; }
+function requestSeek(t){
+  if (video.readyState < 1) return;
+  t = Math.min(t, Math.max(0, bufferedEnd() - 0.1));
+  if (seekBusy) { pendingTime = t; return; }
+  if (Math.abs(video.currentTime - t) < 0.001) return;
+  seekBusy = true; video.currentTime = t;
+}
 video.addEventListener('seeked', () => { seekBusy = false; if (pendingTime !== null) { const t = pendingTime; pendingTime = null; requestSeek(t); } });
 video.addEventListener('error', () => { seekBusy = false; pendingTime = null; failVideo(); });
 
@@ -655,37 +671,68 @@ function tick(now){
   let rest = false;
   if (Math.abs(target - shown) < 0.0005 && loadK >= 1) { shown = target; rest = true; }
   if (rest) { rafId = null; lastTick = 0; } else rafId = requestAnimationFrame(tick);
-  if (video.duration) requestSeek(Math.min(videoTime(shown), video.duration - 0.05));
+  requestSeek(Math.min(videoTime(shown), dur() - 0.05));
   updateCaptions(shown, now);
 }
 function onScroll(){ target = heroProgress(); if (rafId === null && heroOnScreen) rafId = requestAnimationFrame(tick); }
 new IntersectionObserver(es => { heroOnScreen = es[0].isIntersecting; if (heroOnScreen) onScroll(); }, { threshold: 0 }).observe(hero);
 
 let started = false;
-function startBlobFetch(){ if (started) return; started = true; loadHeroBlob().catch(failVideo); }
+function startFetch(){ if (started) return; started = true; loadHero().catch(failVideo); }
 function initHeroOnce(){
   if (heroInit) return; heroInit = true;
   posterLayer.style.backgroundImage = "url('assets/hero-poster.jpg')";
-  const img = new Image(); img.onload = startBlobFetch; img.onerror = startBlobFetch; img.src = 'assets/hero-poster.jpg';
-  setTimeout(startBlobFetch, 4000);
+  startFetch();   // the film is the page's main asset: start it at once, the poster loads alongside
 }
-async function loadHeroBlob(){
+function showVideoWhenReady(){
+  const show = () => { requestSeek(Math.min(videoTime(heroProgress()), dur() - 0.05)); stage.classList.add('video-ready'); };
+  if (video.readyState >= 2) show(); else video.addEventListener('loadeddata', show, { once: true });
+}
+async function loadHero(){
   if (location.protocol === 'file:') throw new Error('file protocol');
   const ctrl = new AbortController(); let watchdog = setTimeout(() => ctrl.abort(), 20000);
-  const res = await fetch(VIDEO_URL, { priority: 'low', signal: ctrl.signal });
+  const res = await fetch(VIDEO_URL, { priority: 'high', signal: ctrl.signal });
   if (!res.ok || !res.body) throw new Error('fetch failed');
   const total = Number(res.headers.get('Content-Length')) || VIDEO_BYTES;
+
+  // MediaSource path: append fragments as they arrive. Any failure drops back to the whole-file path below,
+  // which uses the same bytes, so nothing is fetched twice.
+  let mse = MSE_OK, ms = null, sb = null, queue = [], fetchDone = false;
+  const mseFail = () => { if (!mse) return; mse = false; sb = null; queue = []; try { if (ms && ms.readyState === 'open') ms.endOfStream(); } catch (e) {} };
+  const pump = () => {
+    if (!mse || !sb || sb.updating || !queue.length) return;
+    try { sb.appendBuffer(queue.shift()); } catch (e) { mseFail(); }
+  };
+  const finish = () => { if (mse && ms.readyState === 'open' && fetchDone && !queue.length && sb && !sb.updating) { try { ms.endOfStream(); } catch (e) {} } };
+  if (mse) {
+    ms = new MediaSource(); video.src = URL.createObjectURL(ms);
+    ms.addEventListener('sourceopen', () => {
+      try {
+        sb = ms.addSourceBuffer(VIDEO_MIME); ms.duration = VIDEO_DUR;
+        sb.addEventListener('updateend', () => { requestSeek(Math.min(videoTime(shown), dur() - 0.05)); pump(); finish(); });
+        sb.addEventListener('error', mseFail);
+        pump();
+      } catch (e) { mseFail(); }
+    }, { once: true });
+    showVideoWhenReady();
+  }
+
   const reader = res.body.getReader(); const chunks = []; let got = 0, lastRing = 0;
   for (;;) {
     const { done, value } = await reader.read(); if (done) break;
     clearTimeout(watchdog); watchdog = setTimeout(() => ctrl.abort(), 20000);
     chunks.push(value); got += value.length;
+    if (mse) { queue.push(value); pump(); }
     const frac = Math.min(1, got / total); const now = performance.now();
     if (now - lastRing > 100 || frac === 1) { lastRing = now; ring.style.setProperty('--ld', Math.round(126 * (1 - frac))); }
   }
-  clearTimeout(watchdog); ring.style.setProperty('--ld', 0);
+  clearTimeout(watchdog); ring.style.setProperty('--ld', 0); fetchDone = true;
+  if (mse) { finish(); stage.classList.add('video-loaded'); return; }
+
+  // Whole-file path (no MediaSource for this codec, or it failed part way).
   video.src = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' })); video.load();
-  video.addEventListener('canplay', () => { requestSeek(Math.min(videoTime(heroProgress()), video.duration - 0.05)); stage.classList.add('video-ready'); }, { once: true });
+  showVideoWhenReady();
+  stage.classList.add('video-loaded');
 }
 function failVideo(){
   if (stage.classList.contains('video-failed')) return;
