@@ -22,7 +22,8 @@
   var f = new URLSearchParams(location.search).get('hdr');
   var mac = /Mac/.test(navigator.platform || '') || (navigator.userAgentData && navigator.userAgentData.platform === 'macOS');
   var hdr = f === '1' || (f !== '0' && (matchMedia('(dynamic-range: high)').matches || mac) && document.createElement('video').canPlayType('video/mp4; codecs="hvc1.2.4.L123.B0"') !== '');
-  var url = ph ? 'assets/hero-scrub-phone-frag.mp4' : (hdr ? 'assets/hero-scrub-hdr-frag.mp4' : 'assets/hero-scrub-frag.mp4');
+  // Phones scrub a packed frame sequence (no video decoder); desktops stream the film.
+  var url = ph ? 'assets/hero-frames-phone.bin' : (hdr ? 'assets/hero-scrub-hdr-frag.mp4' : 'assets/hero-scrub-frag.mp4');
   var sprite = new Image(); sprite.decoding = 'async'; sprite.fetchPriority = 'high'; sprite.src = ph ? 'assets/hero-sprite-phone.jpg' : 'assets/hero-sprite-desk.jpg';
   var ctrl = ('AbortController' in window) ? new AbortController() : null;
   // The sprite goes first so the scrub is live within the first few hundred KB; the film starts once it has
@@ -713,14 +714,91 @@ function drawSprite(t){
   cx.drawImage(spriteImg, (i % SPRITE.cols) * SPRITE.fw, Math.floor(i / SPRITE.cols) * SPRITE.fh, SPRITE.fw, SPRITE.fh, dx, dy, dw, dh);
 }
 function videoCovers(t){ return stage.classList.contains('video-ready') && !stage.classList.contains('video-failed') && t <= bufferedEnd() - (stage.classList.contains('video-loaded') ? 0 : 0.15); }
+/* ---------- phones: frame sequence on canvas ----------
+   The film as 537 WebP stills at 10 fps in one packed file (scripts/pack-frames.py), fetched as a stream and
+   indexed as bytes arrive. Every scroll draws the nearest frame that is here and decoded; decoding runs a few
+   frames ahead in the direction of travel. No video seeks, so the picture tracks the finger. */
+const FRAMES_URL = 'assets/hero-frames-phone.bin', FRAMES_BYTES = 7958789;
+const FRAMES_MODE = PHONE && typeof createImageBitmap === 'function';
+const FR = { hdr: null, buf: null, got: 0, offs: null, sizeOf: null, avail: null, availCount: 0, packPos: 0, packOff: 0, cache: new Map(), decoding: new Set(), lru: [], shownIdx: -1, want: -1, dir: 1, lastT: 0 };
+const FR_CACHE = 32;
+function framesIndex(){
+  // walk the pack order; a frame is available once all its bytes are in
+  if (!FR.hdr) return;
+  const h = FR.hdr;
+  while (FR.packPos < h.n && FR.packOff + h.sizes[FR.packPos] <= FR.got) {
+    const i = h.order[FR.packPos]; FR.offs[i] = FR.packOff; FR.sizeOf[i] = h.sizes[FR.packPos]; FR.avail[i] = 1; FR.availCount++;
+    FR.packOff += h.sizes[FR.packPos]; FR.packPos++;
+  }
+}
+function framesFeed(chunk){
+  if (!FR.buf) FR.buf = new Uint8Array(FRAMES_BYTES);
+  if (FR.got + chunk.length > FR.buf.length) { const nb = new Uint8Array(Math.max(FR.buf.length * 2, FR.got + chunk.length)); nb.set(FR.buf.subarray(0, FR.got)); FR.buf = nb; }
+  FR.buf.set(chunk, FR.got); FR.got += chunk.length;
+  if (!FR.hdr && FR.got >= 8) {
+    const hl = new DataView(FR.buf.buffer, 4, 4).getUint32(0, true);
+    if (FR.got >= 8 + hl) {
+      if (String.fromCharCode(...FR.buf.subarray(0, 4)) !== 'RYUF') throw new Error('bad frame pack');
+      FR.hdr = JSON.parse(new TextDecoder().decode(FR.buf.subarray(8, 8 + hl)));
+      FR.offs = new Uint32Array(FR.hdr.n); FR.sizeOf = new Uint32Array(FR.hdr.n); FR.avail = new Uint8Array(FR.hdr.n); FR.packOff = 8 + hl;
+    }
+  }
+  framesIndex();
+}
+function nearestAvail(i){
+  if (!FR.hdr || !FR.availCount) return -1;
+  for (let d = 0; d < FR.hdr.n; d++) { if (i + d < FR.hdr.n && FR.avail[i + d]) return i + d; if (i - d >= 0 && FR.avail[i - d]) return i - d; }
+  return -1;
+}
+function nearestDecoded(i){
+  let best = -1, bd = 1e9;
+  FR.cache.forEach((bm, k) => { const d = Math.abs(k - i); if (d < bd) { bd = d; best = k; } });
+  return best;
+}
+function decodeFrame(i){
+  if (FR.cache.has(i) || FR.decoding.has(i) || !FR.avail[i]) return;
+  FR.decoding.add(i);
+  const blob = new Blob([FR.buf.subarray(FR.offs[i], FR.offs[i] + FR.sizeOf[i])], { type: FR.hdr.type });
+  createImageBitmap(blob).then(bm => {
+    FR.decoding.delete(i); FR.cache.set(i, bm); FR.lru.push(i);
+    while (FR.lru.length > FR_CACHE) { const old = FR.lru.shift(); if (old !== FR.want && FR.cache.has(old)) { const b = FR.cache.get(old); if (b.close) b.close(); FR.cache.delete(old); } }
+    if (i === FR.want) drawFrame(i);
+    if (health.framesMs === undefined) { health.framesMs = Math.round(performance.now() - health.t0); if (health.firstFrameMs === null) health.firstFrameMs = health.framesMs; }
+  }).catch(() => { FR.decoding.delete(i); });
+}
+function drawFrame(i){
+  const bm = FR.cache.get(i); if (!bm) return;
+  const w = stage.clientWidth, h = stage.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
+  if (w !== cvW || h !== cvH) { cvW = w; cvH = h; canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  const ar = FR.hdr.w / FR.hdr.h; let dw = w, dh = w / ar; if (dh > h) { dh = h; dw = h * ar; }
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, w, h);
+  cx.drawImage(bm, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  FR.shownIdx = i; spriteFrame = -1;   // the sprite will redraw if it is needed again
+  if (!stage.classList.contains('video-ready')) stage.classList.add('video-ready', 'sprite-ready');
+}
+function framesShow(t){
+  const h = FR.hdr; if (!h) { drawSprite(t); health.displayed = 'sprite'; health.displayedTime = clamp(Math.floor(t), 0, SPRITE.n - 1); return; }
+  const ideal = clamp(Math.round(t * h.fps), 0, h.n - 1);
+  FR.dir = t >= FR.lastT ? 1 : -1; FR.lastT = t;
+  const i = nearestAvail(ideal);
+  // until frames near this moment have arrived, the 1 fps sprite is the closer picture
+  if (i < 0 || Math.abs(i - ideal) > h.fps * 0.6) { drawSprite(t); health.displayed = 'sprite'; health.displayedTime = clamp(Math.floor(t), 0, SPRITE.n - 1); return; }
+  FR.want = i;
+  if (FR.cache.has(i)) { if (FR.shownIdx !== i) drawFrame(i); }
+  else { decodeFrame(i); const d = nearestDecoded(i); if (d >= 0 && Math.abs(d - i) <= h.fps * 0.6 && FR.shownIdx !== d) drawFrame(d); else if (d < 0) drawSprite(t); }
+  // read ahead in the direction of travel
+  for (let k = 1; k <= 6; k++) { const j = nearestAvail(i + k * FR.dir); if (j >= 0 && j !== i) decodeFrame(j); }
+  health.displayed = 'frame'; health.displayedTime = FR.shownIdx >= 0 ? FR.shownIdx / h.fps : ideal / h.fps;
+}
 function present(t){
+  if (FRAMES_MODE) return framesShow(t);
   const on = videoCovers(t);
   if (on !== videoOn) { videoOn = on; stage.classList.toggle('video-on', on); }
   if (on) requestSeek(t); else drawSprite(t);
   health.displayed = on ? 'video' : 'sprite'; health.displayedTime = on ? video.currentTime : clamp(Math.floor(t), 0, SPRITE.n - 1);
 }
-const VIDEO_URL = FILM.url, VIDEO_MIME = FILM.mime;
-if (EARLY && EARLY.url !== VIDEO_URL && EARLY.ctrl) EARLY.ctrl.abort();   // the early guess differed; fetch the right cut below
+const VIDEO_URL = FRAMES_MODE ? FRAMES_URL : FILM.url, VIDEO_MIME = FILM.mime;
+if (EARLY && EARLY.url !== VIDEO_URL && EARLY.ctrl) EARLY.ctrl.abort();   // the early guess differed; fetch the right file below
 const VIDEO_DUR = 53.72;  // both films run this long; lets the scrub map scroll to time before the download finishes
 // Progressive loading: the film is fragmented MP4 streamed into a MediaSource, so the first frame shows after a few
 // hundred KB and the scrubbable range grows as bytes arrive. Browsers without MediaSource for this codec get the
@@ -734,12 +812,12 @@ const MSE_OK = !!MSClass && MSClass.isTypeSupported(VIDEO_MIME);
 // frame keeps what has arrived scrubbable and simply stops there. Timings are kept in window.__heroHealth and
 // logged once, so the problem can be read off the console (and checked by scripts/check-hero.mjs in CI).
 const FIRST_FRAME_LIMIT = 6000, STALL_LIMIT = 10000, SEEK_LIMIT = 1500;
-const health = window.__heroHealth = { mode: MSE_OK ? 'stream' : 'whole', t0: 0, firstFrameMs: null, loadedMs: null, bytes: 0, stalls: 0, seekResets: 0, outcome: 'pending' };
+const health = window.__heroHealth = { mode: FRAMES_MODE ? 'frames' : (MSE_OK ? 'stream' : 'whole'), t0: 0, firstFrameMs: null, loadedMs: null, bytes: 0, stalls: 0, seekResets: 0, outcome: 'pending' };
 function heroReport(outcome){ if (health.outcome !== 'pending') return; health.outcome = outcome; console.info('[hero] ' + outcome, JSON.stringify(health)); }
 const VIDEO_END = 0.9;   // fraction of the scroll at which the film reaches its last frame (below 1 holds the last frame)
 const dur = () => (isFinite(video.duration) && video.duration > 0) ? video.duration : VIDEO_DUR;
 const videoTime = p => Math.min(1, p / VIDEO_END) * dur();
-const VIDEO_BYTES = FILM.bytes;
+const VIDEO_BYTES = FRAMES_MODE ? FRAMES_BYTES : FILM.bytes;
 const bands = bandEls.map(b => ({ el: b, a: +b.dataset.a, b: +b.dataset.b, ramp: b.dataset.ramp ? +b.dataset.ramp : null, op: -1, k: -1 }));
 let target = 0, shown = 0, rafId = null, lastTick = 0, heroOnScreen = true, scrubOn = false, heroInit = false;
 let loadK = 0, loadStart = 0, cueGone = false;
@@ -792,7 +870,7 @@ function tick(now){
 }
 function onScroll(){ target = heroProgress(); if (rafId === null && heroOnScreen) rafId = requestAnimationFrame(tick); }
 new IntersectionObserver(es => { heroOnScreen = es[0].isIntersecting; if (heroOnScreen) onScroll(); }, { threshold: 0 }).observe(hero);
-addEventListener('resize', () => { spriteFrame = -1; if (!videoOn) drawSprite(Math.min(videoTime(shown), dur() - 0.05)); });
+addEventListener('resize', () => { spriteFrame = -1; FR.shownIdx = -1; cvW = 0; present(Math.min(videoTime(shown), dur() - 0.05)); });
 
 let started = false;
 function startFetch(){ if (started) return; started = true; loadHero().catch(failVideo); }
@@ -822,7 +900,7 @@ async function loadHero(){
   let watchdog = setTimeout(stop, STALL_LIMIT);
   // First-frame budget: past it, stop waiting for the film. The sprite keeps the scrub working; only if that is
   // missing too does the header fall to its still form.
-  const firstFrameTimer = setTimeout(() => { if (!stage.classList.contains('video-ready')) { stop(); if (spriteImg) heroReport('sprite only (film late)'); else failVideo('first frame late'); } }, FIRST_FRAME_LIMIT);
+  const firstFrameTimer = setTimeout(() => { if (!stage.classList.contains('video-ready') && !(FRAMES_MODE && FR.hdr)) { stop(); if (spriteImg) heroReport('sprite only (film late)'); else failVideo('first frame late'); } }, FIRST_FRAME_LIMIT);
   const res = await (early ? early : fetch(VIDEO_URL, { priority: 'high', signal: ctrl.signal }));
   if (!res) throw new Error('fetch failed');
   if (!res.ok || !res.body) throw new Error('fetch failed');
@@ -830,7 +908,7 @@ async function loadHero(){
 
   // MediaSource path: append fragments as they arrive. Any failure drops back to the whole-file path below,
   // which uses the same bytes, so nothing is fetched twice.
-  let mse = MSE_OK, ms = null, sb = null, queue = [], fetchDone = false;
+  let mse = !FRAMES_MODE && MSE_OK, ms = null, sb = null, queue = [], fetchDone = false;
   const mseFail = () => { if (!mse) return; mse = false; sb = null; queue = []; try { if (ms && ms.readyState === 'open') ms.endOfStream(); } catch (e) {} };
   const pump = () => {
     if (!mse || !sb || sb.updating || !queue.length) return;
@@ -859,18 +937,21 @@ async function loadHero(){
       // The download went quiet (or the first-frame budget passed). Keep whatever frames are here; the sprite covers the rest.
       health.stalls++; clearTimeout(watchdog); clearTimeout(firstFrameTimer); ring.style.setProperty('--ld', 0);
       if (mse) { fetchDone = true; finish(); }
+      if (FRAMES_MODE) framesIndex();
       if (stage.classList.contains('video-ready') || spriteImg) { stage.classList.add('video-loaded'); heroReport(stage.classList.contains('video-ready') ? 'partial' : 'sprite only (film stalled)'); return; }
       throw new Error('download stalled');
     }
     const { done, value } = step; if (done) break;
     clearTimeout(watchdog); watchdog = setTimeout(stop, STALL_LIMIT);
-    chunks.push(value); got += value.length; health.bytes = got;
-    if (mse) { queue.push(value); pump(); }
+    got += value.length; health.bytes = got;
+    if (FRAMES_MODE) { framesFeed(value); if (!rafId && heroOnScreen) present(Math.min(videoTime(shown), dur() - 0.05)); }
+    else { chunks.push(value); if (mse) { queue.push(value); pump(); } }
     const frac = Math.min(1, got / total); const now = performance.now();
     if (now - lastRing > 100 || frac === 1) { lastRing = now; ring.style.setProperty('--ld', Math.round(126 * (1 - frac))); }
   }
   clearTimeout(watchdog); clearTimeout(firstFrameTimer); ring.style.setProperty('--ld', 0); fetchDone = true;
   health.loadedMs = Math.round(performance.now() - health.t0);
+  if (FRAMES_MODE) { framesIndex(); stage.classList.add('video-loaded'); present(Math.min(videoTime(shown), dur() - 0.05)); heroReport('ok'); return; }
   if (mse) { finish(); stage.classList.add('video-loaded'); heroReport('ok'); return; }
 
   // Whole-file path (no MediaSource for this codec, or it failed part way).

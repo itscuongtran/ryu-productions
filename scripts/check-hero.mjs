@@ -33,6 +33,20 @@ if (films.length < 3) fail('index.html no longer declares the FILMS table the wa
 if (!/MSClass\.isTypeSupported\(VIDEO_MIME\)/.test(html)) fail('index.html no longer streams the hero through MediaSource');
 if (!/FIRST_FRAME_LIMIT/.test(html)) fail('index.html lost the first-frame safeguard');
 if (!/window\.__heroEarly/.test(html)) fail('index.html lost the early kick-off script in <head>');
+{
+  const fp = path.join(root, 'assets/hero-frames-phone.bin');
+  const want = html.match(/FRAMES_BYTES = (\d+)/);
+  if (!fs.existsSync(fp)) fail('phone frame pack missing: assets/hero-frames-phone.bin');
+  else {
+    const b = fs.readFileSync(fp);
+    const size = b.length, hl = b.readUInt32LE(4);
+    let hdr = null; try { hdr = JSON.parse(b.subarray(8, 8 + hl).toString('utf8')); } catch (e) {}
+    if (b.subarray(0, 4).toString('latin1') !== 'RYUF' || !hdr) fail('phone frame pack is not in the RYUF format; re-run scripts/pack-frames.py');
+    else if (!want || +want[1] !== size) fail(`phone frame pack is ${size} bytes but index.html expects ${want && want[1]}: update FRAMES_BYTES`);
+    else if (hdr.n < 400 || hdr.fps < 8) fail(`phone frame pack is too coarse: ${hdr.n} frames at ${hdr.fps} fps`);
+    else ok(`phone frame pack: ${hdr.n} frames at ${hdr.fps} fps, ${hdr.w}x${hdr.h}, ${size} bytes`);
+  }
+}
 for (const sp of ['assets/hero-sprite-phone.jpg', 'assets/hero-sprite-desk.jpg']) {
   if (!fs.existsSync(path.join(root, sp))) fail(`sprite sheet missing: ${sp}`);
   else if (fs.statSync(path.join(root, sp)).size > 900_000) fail(`sprite sheet ${sp} is over 900 KB; it must arrive before the film`);
@@ -98,7 +112,8 @@ async function browserCheck(phone) {
     await page.goto(url, { waitUntil: 'domcontentloaded' });
     const stageState = () => page.evaluate(() => {
       const c = document.getElementById('stage').classList, v = document.getElementById('hero'), b = v.buffered;
-      return { ready: c.contains('video-ready'), loaded: c.contains('video-loaded'), failed: c.contains('video-failed'), t: v.currentTime, buf: b.length ? b.end(b.length - 1) : 0, health: window.__heroHealth };
+      const h = window.__heroHealth;
+      return { ready: c.contains('video-ready'), loaded: c.contains('video-loaded'), failed: c.contains('video-failed'), t: h && h.displayed === 'frame' ? +h.displayedTime : v.currentTime, buf: b.length ? b.end(b.length - 1) : 0, health: h };
     });
     const scrubOn = await page.evaluate(() => !document.querySelector('.stage') || getComputedStyle(document.querySelector('.stage')).display !== 'none');
     if (!scrubOn) { fail(`the scrolling header is not active on ${label}`); return; }
@@ -117,17 +132,17 @@ async function browserCheck(phone) {
 
     await page.waitForFunction(() => { const c = document.getElementById('stage').classList; return c.contains('video-ready') || c.contains('video-failed'); }, null, { timeout: FIRST_FRAME_BUDGET + 4000 }).catch(() => {});
     let st = await stageState();
-    const first = (st.health && st.health.videoMs) || (Date.now() - t0);   // measured by the page from its own start
+    const first = (st.health && (st.health.videoMs || st.health.framesMs)) || (Date.now() - t0);   // measured by the page from its own start
     if (st.failed) fail(`${label}: film failed: ${st.health && st.health.outcome}`);
     else if (!st.ready) fail(`${label}: first film frame not ready after ${first} ms (budget ${FIRST_FRAME_BUDGET})`);
     else if (first > FIRST_FRAME_BUDGET) fail(`${label}: first film frame took ${first} ms (budget ${FIRST_FRAME_BUDGET}) at ${THROTTLE_MBPS} Mbps`);
-    else ok(`${label}: first frame on screen after ${first} ms at ${THROTTLE_MBPS} Mbps`);
+    else ok(`${label}: first ${st.health && st.health.mode === 'frames' ? 'frame' : 'film frame'} on screen after ${first} ms at ${THROTTLE_MBPS} Mbps (${st.health && st.health.mode})`);
 
     const range = await page.evaluate(() => document.querySelector('.hero').offsetHeight - innerHeight);
     await page.evaluate(y => scrollTo(0, y), Math.round(range * 0.3));
     await page.waitForTimeout(SCRUB_BUDGET);
     st = await stageState();
-    if (st.t > 0.5) ok(`${label}: scrub responds, film at ${st.t.toFixed(2)} s after a scroll to 30%`);
+    if (st.t > 0.5) ok(`${label}: scrub responds, film at ${st.t.toFixed(2)} s after a scroll to 30% (showing ${st.health && st.health.displayed})`);
     else fail(`scrub did not respond: film still at ${st.t.toFixed(2)} s ${SCRUB_BUDGET} ms after a scroll (buffered ${st.buf.toFixed(2)} s)`);
 
     await page.waitForFunction(() => { const c = document.getElementById('stage').classList; return c.contains('video-loaded') || c.contains('video-failed'); }, null, { timeout: FULL_LOAD_BUDGET }).catch(() => {});
