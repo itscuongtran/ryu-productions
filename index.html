@@ -14,6 +14,25 @@
 <meta property="og:image" content="https://ryuproductions.co/assets/cover-apprentice.jpg">
 <link rel="icon" type="image/png" href="assets/favicon.png">
 <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+<script>
+// Opening film, started before anything else loads: which cut this device gets, the 1 fps sprite sheet that makes
+// the scrub instant, and the film's download. The main script at the end of the page picks these up.
+(function(){
+  var ph = matchMedia('(max-width: 720px), (orientation: portrait) and (max-width: 1024px), (orientation: portrait) and (pointer: coarse)').matches;
+  var f = new URLSearchParams(location.search).get('hdr');
+  var mac = /Mac/.test(navigator.platform || '') || (navigator.userAgentData && navigator.userAgentData.platform === 'macOS');
+  var hdr = f === '1' || (f !== '0' && (matchMedia('(dynamic-range: high)').matches || mac) && document.createElement('video').canPlayType('video/mp4; codecs="hvc1.2.4.L123.B0"') !== '');
+  var url = ph ? 'assets/hero-scrub-phone-frag.mp4' : (hdr ? 'assets/hero-scrub-hdr-frag.mp4' : 'assets/hero-scrub-frag.mp4');
+  var sprite = new Image(); sprite.decoding = 'async'; sprite.fetchPriority = 'high'; sprite.src = ph ? 'assets/hero-sprite-phone.jpg' : 'assets/hero-sprite-desk.jpg';
+  var ctrl = ('AbortController' in window) ? new AbortController() : null;
+  // The sprite goes first so the scrub is live within the first few hundred KB; the film starts once it has
+  // landed (or after 1.2 s regardless), so the two never share a slow line at the worst moment.
+  var start, E = window.__heroEarly = { phone: ph, hdr: hdr, url: url, sprite: sprite, ctrl: ctrl, t0: performance.now(), fetch: null };
+  E.fetch = location.protocol === 'file:' ? null : new Promise(function(resolve){ start = function(){ start = null; resolve(fetch(url, { priority: 'high', signal: ctrl && ctrl.signal }).catch(function(){ return null; })); }; });
+  var go = function(){ if (start) start(); };
+  sprite.addEventListener('load', go); sprite.addEventListener('error', go); setTimeout(go, 1200);
+})();
+</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Archivo:wght@300;400;500&family=JetBrains+Mono:wght@400&display=swap" rel="stylesheet">
@@ -93,7 +112,10 @@ h1,h2,h3{font-family:var(--display);font-weight:800;line-height:1.04;letter-spac
 .stage{position:sticky;top:0;height:100vh;height:100svh;overflow:hidden;background:var(--canvas)}
 .poster{position:absolute;inset:0;background-size:contain;background-repeat:no-repeat;background-position:center center}
 #hero{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;object-position:center center;opacity:0;transition:opacity 1.2s var(--ease);will-change:transform;transform:translateZ(0)}
-.stage.video-ready #hero{opacity:1}
+#herocv{position:absolute;inset:0;width:100%;height:100%;opacity:0;transition:opacity .4s var(--ease)}
+.stage.sprite-ready #herocv{opacity:1}
+.stage.sprite-ready .poster{opacity:0}
+.stage.video-on #hero{opacity:1;transition-duration:.25s}
 .stage.video-failed #hero{display:none}
 .scrim{position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 120% 90% at 50% 45%,rgba(10,10,18,0) 35%,rgba(10,10,18,.62) 100%)}
 .stage .frame{position:absolute;inset:0;pointer-events:none}
@@ -396,6 +418,7 @@ body.paused *,body.paused *::before,body.paused *::after{animation-play-state:pa
 <header class="hero" id="top">
   <div class="stage" id="stage">
     <div class="poster"></div>
+    <canvas id="herocv" aria-hidden="true"></canvas>
     <video id="hero" preload="none" muted playsinline aria-hidden="true" tabindex="-1"></video>
     <div class="scrim" aria-hidden="true"></div>
     <div class="frame" aria-hidden="true">
@@ -650,14 +673,54 @@ const HDR_OK = HDR_FORCE === '1' || (HDR_FORCE !== '0'
   && (matchMedia('(dynamic-range: high)').matches || IS_MAC)
   && document.createElement('video').canPlayType('video/mp4; codecs="hvc1.2.4.L123.B0"') !== '');
 // Phones get a 1.6:1 band of the film (the centre of the frame, where the subjects are) at a quarter of the bytes.
-const PHONE = matchMedia('(max-width: 720px), (orientation: portrait) and (max-width: 1024px), (orientation: portrait) and (pointer: coarse)').matches;
+const EARLY = window.__heroEarly || null;
+const PHONE = EARLY ? EARLY.phone : matchMedia('(max-width: 720px), (orientation: portrait) and (max-width: 1024px), (orientation: portrait) and (pointer: coarse)').matches;
+const COARSE = matchMedia('(pointer: coarse)').matches;
 const FILMS = {
   hdr:   { url: 'assets/hero-scrub-hdr-frag.mp4',   bytes: 35770335, mime: 'video/mp4; codecs="hvc1.2.4.L120.B0"' },
   desk:  { url: 'assets/hero-scrub-frag.mp4',       bytes: 34819646, mime: 'video/mp4; codecs="avc1.640028"' },
-  phone: { url: 'assets/hero-scrub-phone-frag.mp4', bytes: 14237559, mime: 'video/mp4; codecs="avc1.640028"' }
+  phone: { url: 'assets/hero-scrub-phone-frag.mp4', bytes: 12238004, mime: 'video/mp4; codecs="avc1.640028"' }
 };
-const FILM = PHONE ? FILMS.phone : (HDR_OK ? FILMS.hdr : FILMS.desk);
+const FILM = PHONE ? FILMS.phone : ((EARLY ? EARLY.hdr : HDR_OK) ? FILMS.hdr : FILMS.desk);
+// The sprite sheet: one frame per second of the film, 6 across, drawn on a canvas under the video. It arrives in a
+// few hundred KB and makes the scrub answer the finger at once; the video takes over wherever it has buffered.
+const SPRITE = PHONE ? { src: 'assets/hero-sprite-phone.jpg', fw: 480, fh: 300, cols: 6, n: 54 } : { src: 'assets/hero-sprite-desk.jpg', fw: 640, fh: 272, cols: 6, n: 54 };
+const canvas = $('#herocv'), cx = canvas.getContext('2d');
+let spriteImg = null, spriteFrame = -1, cvW = 0, cvH = 0, videoOn = false;
+function spriteReady(img){
+  spriteImg = img; stage.classList.add('sprite-ready');
+  if (health.firstFrameMs === null) health.firstFrameMs = Math.round(performance.now() - health.t0);
+  health.spriteMs = Math.round(performance.now() - health.t0);
+  spriteFrame = -1; drawSprite(videoTime(shown));
+}
+function loadSprite(){
+  const img = (EARLY && EARLY.sprite) || new Image();
+  if (!EARLY || !EARLY.sprite) img.src = SPRITE.src;
+  if (img.complete && img.naturalWidth) spriteReady(img);
+  else { img.addEventListener('load', () => spriteReady(img), { once: true }); img.addEventListener('error', () => { health.spriteFailed = true; }, { once: true }); }
+}
+function drawSprite(t){
+  if (!spriteImg) return;
+  const w = stage.clientWidth, h = stage.clientHeight, dpr = Math.min(2, devicePixelRatio || 1);
+  const i = clamp(Math.floor(t), 0, SPRITE.n - 1);
+  if (i === spriteFrame && w === cvW && h === cvH) return;
+  if (w !== cvW || h !== cvH) { cvW = w; cvH = h; canvas.width = Math.round(w * dpr); canvas.height = Math.round(h * dpr); }
+  spriteFrame = i;
+  // same geometry as the video's object-fit: contain
+  const ar = SPRITE.fw / SPRITE.fh; let dw = w, dh = w / ar; if (dh > h) { dh = h; dw = h * ar; }
+  const dx = (w - dw) / 2, dy = (h - dh) / 2;
+  cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, w, h);
+  cx.drawImage(spriteImg, (i % SPRITE.cols) * SPRITE.fw, Math.floor(i / SPRITE.cols) * SPRITE.fh, SPRITE.fw, SPRITE.fh, dx, dy, dw, dh);
+}
+function videoCovers(t){ return stage.classList.contains('video-ready') && !stage.classList.contains('video-failed') && t <= bufferedEnd() - (stage.classList.contains('video-loaded') ? 0 : 0.15); }
+function present(t){
+  const on = videoCovers(t);
+  if (on !== videoOn) { videoOn = on; stage.classList.toggle('video-on', on); }
+  if (on) requestSeek(t); else drawSprite(t);
+  health.displayed = on ? 'video' : 'sprite'; health.displayedTime = on ? video.currentTime : clamp(Math.floor(t), 0, SPRITE.n - 1);
+}
 const VIDEO_URL = FILM.url, VIDEO_MIME = FILM.mime;
+if (EARLY && EARLY.url !== VIDEO_URL && EARLY.ctrl) EARLY.ctrl.abort();   // the early guess differed; fetch the right cut below
 const VIDEO_DUR = 53.72;  // both films run this long; lets the scrub map scroll to time before the download finishes
 // Progressive loading: the film is fragmented MP4 streamed into a MediaSource, so the first frame shows after a few
 // hundred KB and the scrubbable range grows as bytes arrive. Browsers without MediaSource for this codec get the
@@ -719,22 +782,24 @@ function updateCaptions(p, now){
 function tick(now){
   const dt = Math.min(100, now - (lastTick || now)); lastTick = now;
   if (loadK < 1) { if (!loadStart) loadStart = now; loadK = clamp((now - loadStart) / 1400, 0, 1); loadK = loadK * loadK * (3 - 2 * loadK); }
-  const kk = 0.24;
+  const kk = COARSE ? 1 : 0.24;   // a finger expects 1:1; a wheel likes a little smoothing
   shown += (target - shown) * (1 - Math.pow(1 - kk, dt / 16.667));
   let rest = false;
   if (Math.abs(target - shown) < 0.0005 && loadK >= 1) { shown = target; rest = true; }
   if (rest) { rafId = null; lastTick = 0; } else rafId = requestAnimationFrame(tick);
-  requestSeek(Math.min(videoTime(shown), dur() - 0.05));
+  present(Math.min(videoTime(shown), dur() - 0.05));
   updateCaptions(shown, now);
 }
 function onScroll(){ target = heroProgress(); if (rafId === null && heroOnScreen) rafId = requestAnimationFrame(tick); }
 new IntersectionObserver(es => { heroOnScreen = es[0].isIntersecting; if (heroOnScreen) onScroll(); }, { threshold: 0 }).observe(hero);
+addEventListener('resize', () => { spriteFrame = -1; if (!videoOn) drawSprite(Math.min(videoTime(shown), dur() - 0.05)); });
 
 let started = false;
 function startFetch(){ if (started) return; started = true; loadHero().catch(failVideo); }
 function initHeroOnce(){
   if (heroInit) return; heroInit = true;
   posterLayer.style.backgroundImage = "url('assets/hero-poster.jpg')";
+  loadSprite();
   startFetch();   // the film is the page's main asset: start it at once, the poster loads alongside
 }
 function showVideoWhenReady(){
@@ -742,17 +807,24 @@ function showVideoWhenReady(){
     if (health.firstFrameMs === null) health.firstFrameMs = Math.round(performance.now() - health.t0);
     // Some phone browsers paint nothing until the element has played once; a muted inline play-then-pause is allowed everywhere.
     const p = video.play(); if (p && p.then) p.then(() => video.pause()).catch(() => {}); else video.pause();
-    requestSeek(Math.min(videoTime(heroProgress()), dur() - 0.05)); stage.classList.add('video-ready');
+    health.videoMs = Math.round(performance.now() - health.t0);
+    stage.classList.add('video-ready'); present(Math.min(videoTime(shown), dur() - 0.05));
   };
   if (video.readyState >= 2) show(); else video.addEventListener('loadeddata', show, { once: true });
 }
 async function loadHero(){
   if (location.protocol === 'file:') throw new Error('file protocol');
-  health.t0 = performance.now();
-  const ctrl = new AbortController(); let watchdog = setTimeout(() => ctrl.abort(), STALL_LIMIT);
-  // First-frame budget: past it, stop waiting and give the visitor the still header.
-  const firstFrameTimer = setTimeout(() => { if (!stage.classList.contains('video-ready')) { ctrl.abort(); failVideo('first frame late'); } }, FIRST_FRAME_LIMIT);
-  const res = await fetch(VIDEO_URL, { priority: 'high', signal: ctrl.signal });
+  health.t0 = EARLY ? EARLY.t0 : performance.now();
+  const early = EARLY && EARLY.fetch && EARLY.url === VIDEO_URL ? EARLY.fetch : null;
+  const ctrl = (early && EARLY.ctrl) || new AbortController();
+  let reader = null, stalled = false;
+  const stop = () => { stalled = true; if (reader) reader.cancel().catch(() => {}); else ctrl.abort(); };
+  let watchdog = setTimeout(stop, STALL_LIMIT);
+  // First-frame budget: past it, stop waiting for the film. The sprite keeps the scrub working; only if that is
+  // missing too does the header fall to its still form.
+  const firstFrameTimer = setTimeout(() => { if (!stage.classList.contains('video-ready')) { stop(); if (spriteImg) heroReport('sprite only (film late)'); else failVideo('first frame late'); } }, FIRST_FRAME_LIMIT);
+  const res = await (early ? early : fetch(VIDEO_URL, { priority: 'high', signal: ctrl.signal }));
+  if (!res) throw new Error('fetch failed');
   if (!res.ok || !res.body) throw new Error('fetch failed');
   const total = Number(res.headers.get('Content-Length')) || VIDEO_BYTES;
 
@@ -771,7 +843,7 @@ async function loadHero(){
     ms.addEventListener('sourceopen', () => {
       try {
         sb = ms.addSourceBuffer(VIDEO_MIME); ms.duration = VIDEO_DUR;
-        sb.addEventListener('updateend', () => { requestSeek(Math.min(videoTime(shown), dur() - 0.05)); pump(); finish(); });
+        sb.addEventListener('updateend', () => { present(Math.min(videoTime(shown), dur() - 0.05)); pump(); finish(); });
         sb.addEventListener('error', mseFail);
         pump();
       } catch (e) { mseFail(); }
@@ -779,18 +851,19 @@ async function loadHero(){
     showVideoWhenReady();
   }
 
-  const reader = res.body.getReader(); const chunks = []; let got = 0, lastRing = 0;
+  reader = res.body.getReader(); const chunks = []; let got = 0, lastRing = 0;
   for (;;) {
     let step;
-    try { step = await reader.read(); }
-    catch (e) {
-      // The download went quiet. With frames already on screen, keep them and stop here; otherwise fall to the still header.
-      health.stalls++;
-      if (mse && stage.classList.contains('video-ready')) { fetchDone = true; finish(); ring.style.setProperty('--ld', 0); stage.classList.add('video-loaded'); clearTimeout(firstFrameTimer); heroReport('partial'); return; }
-      throw e;
+    try { step = await reader.read(); } catch (e) { stalled = true; step = { done: true }; }
+    if (step.done && stalled) {
+      // The download went quiet (or the first-frame budget passed). Keep whatever frames are here; the sprite covers the rest.
+      health.stalls++; clearTimeout(watchdog); clearTimeout(firstFrameTimer); ring.style.setProperty('--ld', 0);
+      if (mse) { fetchDone = true; finish(); }
+      if (stage.classList.contains('video-ready') || spriteImg) { stage.classList.add('video-loaded'); heroReport(stage.classList.contains('video-ready') ? 'partial' : 'sprite only (film stalled)'); return; }
+      throw new Error('download stalled');
     }
     const { done, value } = step; if (done) break;
-    clearTimeout(watchdog); watchdog = setTimeout(() => ctrl.abort(), STALL_LIMIT);
+    clearTimeout(watchdog); watchdog = setTimeout(stop, STALL_LIMIT);
     chunks.push(value); got += value.length; health.bytes = got;
     if (mse) { queue.push(value); pump(); }
     const frac = Math.min(1, got / total); const now = performance.now();
@@ -808,6 +881,7 @@ async function loadHero(){
 function failVideo(reason){
   if (stage.classList.contains('video-failed')) return;
   stage.classList.add('video-failed');
+  if (spriteImg || (EARLY && EARLY.sprite && !health.spriteFailed)) { ring.style.setProperty('--ld', 0); stage.classList.add('video-loaded'); heroReport('sprite only (' + (typeof reason === 'string' ? reason : (reason && reason.message) || 'error') + ')'); return; }
   heroReport('still (' + (typeof reason === 'string' ? reason : (reason && reason.message) || 'error') + ')');
   const c = document.createElement('div'); c.className = 'chev'; c.setAttribute('aria-hidden', 'true');
   c.innerHTML = '<svg viewBox="0 0 34 34" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 14l8 8 8-8"/></svg>';
