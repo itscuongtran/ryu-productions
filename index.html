@@ -319,8 +319,33 @@ footer .small{margin-top:14px;font-size:14px}
 }
 @media (max-height:560px){.cue,.side,.frame{display:none}}
 
-/* ---------- the five static-hero gates (must match the JS list exactly) ---------- */
-@media (max-width: 720px),(orientation: portrait) and (max-width: 1024px),(orientation: portrait) and (pointer: coarse),(orientation: landscape) and (pointer: coarse) and (max-height: 560px),(prefers-reduced-motion: reduce){
+/* ---------- phones: the film plays as a cinematic band, logo above it, copy below ---------- */
+@media (max-width: 720px),(orientation: portrait) and (max-width: 1024px),(orientation: portrait) and (pointer: coarse){
+  .hero{height:700vh;height:700svh}
+  #hero{object-fit:contain;object-position:center center}
+  .side{display:none}
+  .band{max-width:none;text-shadow:var(--tshadow)}
+  .band.left::before{display:none}
+  .band.center::before{inset:-24% -14%;border-radius:50%}
+  /* the band sits at mid-screen, 62.5vw tall (width ÷ 1.6); text keeps clear of it */
+  .band.left{left:20px;right:20px;transform:none;text-align:left}
+  .band.center{left:20px;right:20px;top:50%;transform:translateY(-50%);text-align:center}
+  .band.left.intro{top:auto;bottom:calc(50svh + 31.25vw + 22px)}
+  .band.left:not(.intro){top:calc(50svh + 31.25vw + 22px)}
+  .band h1,.band h2{font-size:clamp(20px,6vw,26px);line-height:1.08}
+  .band.intro h1{font-size:18px}
+  .band .band-logo{height:84px;margin-bottom:12px}
+  .band .sub{font-size:15px;margin-top:12px;max-width:none}
+  .band .eyebrow{margin-bottom:10px}
+  .band .ctas{margin-top:16px;gap:10px}
+  .band.center .ctas{justify-content:center}
+  .band.center h2{font-size:clamp(18px,5.4vw,24px)}
+  .band .btn{padding:13px 16px;font-size:12px}
+  .mark.tl,.mark.tr{top:72px}
+}
+
+/* ---------- the static-hero gates (must match the JS list exactly), plus html.hero-static set by the page ---------- */
+@media (orientation: landscape) and (pointer: coarse) and (max-height: 560px),(prefers-reduced-motion: reduce){
   .hero{height:100vh;height:100svh}
   .stage{position:relative;display:none}
   .static-hero{display:flex;position:relative;height:100vh;height:100svh;align-items:flex-end;background:#2b2c2d url("assets/hero-static.jpg") center 40%/cover no-repeat;color:var(--paper);padding:0 20px 56px}
@@ -331,6 +356,15 @@ footer .small{margin-top:14px;font-size:14px}
   .static-hero .ctas{margin-top:22px}
   .static-hero .eyebrow{display:block;margin-bottom:14px}
 }
+html.hero-static .hero{height:100vh;height:100svh}
+html.hero-static .stage{position:relative;display:none}
+html.hero-static .static-hero{display:flex;position:relative;height:100vh;height:100svh;align-items:flex-end;background:#2b2c2d url("assets/hero-static.jpg") center 40%/cover no-repeat;color:var(--paper);padding:0 20px 56px}
+html.hero-static .static-hero::before{content:"";position:absolute;inset:0;background:linear-gradient(to top,rgba(43,44,45,.92) 0%,rgba(43,44,45,.35) 55%,rgba(43,44,45,.15) 100%)}
+html.hero-static .static-hero .in{position:relative;max-width:640px}
+html.hero-static .static-hero h1{font-size:clamp(26px,7.5vw,64px);text-shadow:var(--tshadow)}
+html.hero-static .static-hero p{margin-top:14px;text-shadow:var(--tshadow);max-width:36ch}
+html.hero-static .static-hero .ctas{margin-top:22px}
+html.hero-static .static-hero .eyebrow{display:block;margin-bottom:14px}
 
 /* ---------- reduced motion ---------- */
 @media (prefers-reduced-motion: reduce){
@@ -615,13 +649,22 @@ const IS_MAC = /Mac/.test(navigator.platform || '') || (navigator.userAgentData 
 const HDR_OK = HDR_FORCE === '1' || (HDR_FORCE !== '0'
   && (matchMedia('(dynamic-range: high)').matches || IS_MAC)
   && document.createElement('video').canPlayType('video/mp4; codecs="hvc1.2.4.L123.B0"') !== '');
-const VIDEO_URL = HDR_OK ? 'assets/hero-scrub-hdr-frag.mp4' : 'assets/hero-scrub-frag.mp4';
-const VIDEO_MIME = HDR_OK ? 'video/mp4; codecs="hvc1.2.4.L120.B0"' : 'video/mp4; codecs="avc1.640028"';
+// Phones get a 1.6:1 band of the film (the centre of the frame, where the subjects are) at a quarter of the bytes.
+const PHONE = matchMedia('(max-width: 720px), (orientation: portrait) and (max-width: 1024px), (orientation: portrait) and (pointer: coarse)').matches;
+const FILMS = {
+  hdr:   { url: 'assets/hero-scrub-hdr-frag.mp4',   bytes: 35770335, mime: 'video/mp4; codecs="hvc1.2.4.L120.B0"' },
+  desk:  { url: 'assets/hero-scrub-frag.mp4',       bytes: 34819646, mime: 'video/mp4; codecs="avc1.640028"' },
+  phone: { url: 'assets/hero-scrub-phone-frag.mp4', bytes: 14237559, mime: 'video/mp4; codecs="avc1.640028"' }
+};
+const FILM = PHONE ? FILMS.phone : (HDR_OK ? FILMS.hdr : FILMS.desk);
+const VIDEO_URL = FILM.url, VIDEO_MIME = FILM.mime;
 const VIDEO_DUR = 53.72;  // both films run this long; lets the scrub map scroll to time before the download finishes
 // Progressive loading: the film is fragmented MP4 streamed into a MediaSource, so the first frame shows after a few
 // hundred KB and the scrubbable range grows as bytes arrive. Browsers without MediaSource for this codec get the
 // old path (whole file, then play).
-const MSE_OK = 'MediaSource' in window && MediaSource.isTypeSupported(VIDEO_MIME);
+// iPhone offers ManagedMediaSource (iOS 17.1+) in place of MediaSource; older iPhones take the whole-file path.
+const MSClass = window.ManagedMediaSource || window.MediaSource || null;
+const MSE_OK = !!MSClass && MSClass.isTypeSupported(VIDEO_MIME);
 // Safeguards. A visitor must never meet a header that looks broken: if the first frame is not showing within
 // FIRST_FRAME_LIMIT of the fetch starting, or the download goes quiet for STALL_LIMIT before that, the header
 // settles into its still-image form (poster + captions, no spinner) instead of waiting. A stall after the first
@@ -633,7 +676,7 @@ function heroReport(outcome){ if (health.outcome !== 'pending') return; health.o
 const VIDEO_END = 0.9;   // fraction of the scroll at which the film reaches its last frame (below 1 holds the last frame)
 const dur = () => (isFinite(video.duration) && video.duration > 0) ? video.duration : VIDEO_DUR;
 const videoTime = p => Math.min(1, p / VIDEO_END) * dur();
-const VIDEO_BYTES = HDR_OK ? 35770335 : 34819646;
+const VIDEO_BYTES = FILM.bytes;
 const bands = bandEls.map(b => ({ el: b, a: +b.dataset.a, b: +b.dataset.b, ramp: b.dataset.ramp ? +b.dataset.ramp : null, op: -1, k: -1 }));
 let target = 0, shown = 0, rafId = null, lastTick = 0, heroOnScreen = true, scrubOn = false, heroInit = false;
 let loadK = 0, loadStart = 0, cueGone = false;
@@ -695,7 +738,12 @@ function initHeroOnce(){
   startFetch();   // the film is the page's main asset: start it at once, the poster loads alongside
 }
 function showVideoWhenReady(){
-  const show = () => { if (health.firstFrameMs === null) health.firstFrameMs = Math.round(performance.now() - health.t0); requestSeek(Math.min(videoTime(heroProgress()), dur() - 0.05)); stage.classList.add('video-ready'); };
+  const show = () => {
+    if (health.firstFrameMs === null) health.firstFrameMs = Math.round(performance.now() - health.t0);
+    // Some phone browsers paint nothing until the element has played once; a muted inline play-then-pause is allowed everywhere.
+    const p = video.play(); if (p && p.then) p.then(() => video.pause()).catch(() => {}); else video.pause();
+    requestSeek(Math.min(videoTime(heroProgress()), dur() - 0.05)); stage.classList.add('video-ready');
+  };
   if (video.readyState >= 2) show(); else video.addEventListener('loadeddata', show, { once: true });
 }
 async function loadHero(){
@@ -718,7 +766,8 @@ async function loadHero(){
   };
   const finish = () => { if (mse && ms.readyState === 'open' && fetchDone && !queue.length && sb && !sb.updating) { try { ms.endOfStream(); } catch (e) {} } };
   if (mse) {
-    ms = new MediaSource(); video.src = URL.createObjectURL(ms);
+    ms = new MSClass(); if (window.ManagedMediaSource && ms instanceof window.ManagedMediaSource) video.disableRemotePlayback = true;
+    video.src = URL.createObjectURL(ms);
     ms.addEventListener('sourceopen', () => {
       try {
         sb = ms.addSourceBuffer(VIDEO_MIME); ms.duration = VIDEO_DUR;
@@ -765,14 +814,14 @@ function failVideo(reason){
   ring.replaceWith(c);
 }
 
-/* ---------- the five gates (must match the CSS list exactly) ---------- */
+/* ---------- the static-hero gates (must match the CSS list exactly) ---------- */
 const GATES = [
-  '(max-width: 720px)',
-  '(orientation: portrait) and (max-width: 1024px)',
-  '(orientation: portrait) and (pointer: coarse)',
   '(orientation: landscape) and (pointer: coarse) and (max-height: 560px)',
   '(prefers-reduced-motion: reduce)'
 ];
+// Visitors who asked their browser to save data get the still header rather than a 14 MB film on a metered line.
+const SAVE_DATA = !!(navigator.connection && navigator.connection.saveData);
+if (SAVE_DATA) document.documentElement.classList.add('hero-static');
 function enableScrub(){
   if (scrubOn) return; scrubOn = true;
   initHeroOnce();
@@ -787,7 +836,7 @@ function disableScrub(){
   removeEventListener('scroll', onScroll);
   if (rafId !== null) { cancelAnimationFrame(rafId); rafId = null; }
 }
-function applyHeroMode(){ if (GATES.some(q => matchMedia(q).matches)) disableScrub(); else enableScrub(); }
+function applyHeroMode(){ if (SAVE_DATA || GATES.some(q => matchMedia(q).matches)) disableScrub(); else enableScrub(); }
 const MQLS = GATES.map(q => matchMedia(q));
 MQLS.forEach(m => m.addEventListener('change', applyHeroMode));
 

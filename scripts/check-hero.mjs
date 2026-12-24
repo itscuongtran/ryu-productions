@@ -4,6 +4,7 @@
 //    (so they can stream), put a first frame within the first megabyte, and match the byte counts the page expects.
 // 2. A browser check: loads the page on a throttled 20 Mbps connection and requires the first frame on screen
 //    within FIRST_FRAME_BUDGET ms, the scrub responding to a scroll, the whole film arriving, and no failure mode.
+//    Runs once at desktop size and once as a phone (which must get the smaller phone film).
 //    Set HERO_URL=https://ryuproductions.co/ to run the browser check against the live site instead of the repo.
 //
 // Exit code 1 and a plain message on any failure, so CI goes red and GitHub sends a notification.
@@ -25,10 +26,9 @@ const ok = m => console.log('ok   ' + m);
 
 // ---------- 1. static ----------
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
-const urls = html.match(/VIDEO_URL = HDR_OK \? '([^']+)' : '([^']+)'/);
-const bytes = html.match(/VIDEO_BYTES = HDR_OK \? (\d+) : (\d+)/);
-if (!urls || !bytes) fail('index.html no longer declares VIDEO_URL / VIDEO_BYTES the way this check expects');
-if (!/MediaSource\.isTypeSupported\(VIDEO_MIME\)/.test(html)) fail('index.html no longer streams the hero through MediaSource');
+const films = [...html.matchAll(/(\w+):\s*\{ url: '([^']+)',\s*bytes: (\d+)/g)].map(m => [m[2], +m[3], m[1]]);
+if (films.length < 3) fail('index.html no longer declares the FILMS table the way this check expects');
+if (!/MSClass\.isTypeSupported\(VIDEO_MIME\)/.test(html)) fail('index.html no longer streams the hero through MediaSource');
 if (!/FIRST_FRAME_LIMIT/.test(html)) fail('index.html lost the first-frame safeguard');
 
 function boxes(buf) {
@@ -41,8 +41,8 @@ function boxes(buf) {
   }
   return out;
 }
-if (urls && bytes) {
-  [[urls[1], +bytes[1], 'HDR'], [urls[2], +bytes[2], 'standard']].forEach(([rel, expect, label]) => {
+if (films.length) {
+  films.forEach(([rel, expect, label]) => {
     const f = path.join(root, rel);
     if (!fs.existsSync(f)) return fail(`${label} film missing: ${rel}`);
     const size = fs.statSync(f).size;
@@ -71,12 +71,13 @@ async function serveRepo() {
   return { srv, url: `http://127.0.0.1:${srv.address().port}/` };
 }
 
-async function browserCheck() {
+async function browserCheck(phone) {
   let local = null;
   const url = process.env.HERO_URL || (local = await serveRepo()).url;
   const browser = await chromium.launch({ channel: process.env.HERO_CHANNEL || 'chrome' }).catch(() => chromium.launch());
   try {
-    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const label = phone ? 'phone' : 'desktop';
+    const ctx = await browser.newContext(phone ? { viewport: { width: 390, height: 664 }, isMobile: true, hasTouch: true, deviceScaleFactor: 3, userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1' } : { viewport: { width: 1440, height: 900 } });
     const page = await ctx.newPage();
     const cdp = await ctx.newCDPSession(page);
     await cdp.send('Network.enable');
@@ -92,25 +93,25 @@ async function browserCheck() {
       return { ready: c.contains('video-ready'), loaded: c.contains('video-loaded'), failed: c.contains('video-failed'), t: v.currentTime, buf: b.length ? b.end(b.length - 1) : 0, health: window.__heroHealth };
     });
     const scrubOn = await page.evaluate(() => !document.querySelector('.stage') || getComputedStyle(document.querySelector('.stage')).display !== 'none');
-    if (!scrubOn) { fail('the scrolling header is not active at desktop size'); return; }
+    if (!scrubOn) { fail(`the scrolling header is not active on ${label}`); return; }
 
     await page.waitForFunction(() => { const c = document.getElementById('stage').classList; return c.contains('video-ready') || c.contains('video-failed'); }, null, { timeout: FIRST_FRAME_BUDGET + 4000 }).catch(() => {});
     const first = Date.now() - t0; let st = await stageState();
     if (st.failed) fail(`header fell back to its still form: ${st.health && st.health.outcome}`);
     else if (!st.ready) fail(`first frame not on screen after ${first} ms (budget ${FIRST_FRAME_BUDGET})`);
     else if (first > FIRST_FRAME_BUDGET) fail(`first frame took ${first} ms (budget ${FIRST_FRAME_BUDGET}) at ${THROTTLE_MBPS} Mbps`);
-    else ok(`first frame on screen after ${first} ms at ${THROTTLE_MBPS} Mbps`);
+    else ok(`${label}: first frame on screen after ${first} ms at ${THROTTLE_MBPS} Mbps`);
 
     const range = await page.evaluate(() => document.querySelector('.hero').offsetHeight - innerHeight);
     await page.evaluate(y => scrollTo(0, y), Math.round(range * 0.3));
     await page.waitForTimeout(SCRUB_BUDGET);
     st = await stageState();
-    if (st.t > 0.5) ok(`scrub responds: film at ${st.t.toFixed(2)} s after a scroll to 30%`);
+    if (st.t > 0.5) ok(`${label}: scrub responds, film at ${st.t.toFixed(2)} s after a scroll to 30%`);
     else fail(`scrub did not respond: film still at ${st.t.toFixed(2)} s ${SCRUB_BUDGET} ms after a scroll (buffered ${st.buf.toFixed(2)} s)`);
 
     await page.waitForFunction(() => { const c = document.getElementById('stage').classList; return c.contains('video-loaded') || c.contains('video-failed'); }, null, { timeout: FULL_LOAD_BUDGET }).catch(() => {});
     st = await stageState();
-    if (st.loaded && !st.failed && st.health && st.health.outcome === 'ok') ok(`whole film arrived after ${Date.now() - t0} ms; outcome ${st.health.outcome}`);
+    if (st.loaded && !st.failed && st.health && st.health.outcome === 'ok') ok(`${label}: whole film arrived after ${Date.now() - t0} ms (${st.health.mode}, ${st.health.bytes} bytes)`);
     else fail(`film did not fully arrive within ${FULL_LOAD_BUDGET} ms (outcome ${st.health && st.health.outcome}, buffered ${st.buf.toFixed(2)} s)`);
     if (errors.length) fail('page errors: ' + errors.slice(0, 3).join(' | '));
   } finally {
@@ -122,7 +123,8 @@ async function browserCheck() {
 if (process.argv.includes('--static')) {
   // files only
 } else {
-  await browserCheck().catch(e => fail('browser check could not run: ' + (e && e.message || e)));
+  await browserCheck(false).catch(e => fail('desktop browser check could not run: ' + (e && e.message || e)));
+  await browserCheck(true).catch(e => fail('phone browser check could not run: ' + (e && e.message || e)));
 }
 
 if (failures.length) { console.error(`\n${failures.length} problem(s) with the opening film.`); process.exit(1); }
