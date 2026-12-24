@@ -1,0 +1,37 @@
+# Guards the opening film. Runs on every push (the files in the repo) and every morning against the live site,
+# so a regression shows as a red check and a GitHub notification before visitors meet it.
+name: Hero check
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '23 22 * * *'   # daily, 06:23 Kuala Lumpur
+  workflow_dispatch:
+
+jobs:
+  repo:
+    name: Films in the repo
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-save playwright@1.49.1
+      - run: node scripts/check-hero.mjs
+
+  live:
+    name: Live site
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - run: npm install --no-save playwright@1.49.1
+      - run: node scripts/check-hero.mjs
+        env:
+          HERO_URL: https://ryuproductions.co/

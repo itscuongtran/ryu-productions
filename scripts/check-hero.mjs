@@ -1,0 +1,129 @@
+// Guards the opening film against the first-visit lag: run `node scripts/check-hero.mjs` from the repo root.
+//
+// 1. Static checks on the files in the repo: the two hero films named in index.html exist, are fragmented MP4
+//    (so they can stream), put a first frame within the first megabyte, and match the byte counts the page expects.
+// 2. A browser check: loads the page on a throttled 20 Mbps connection and requires the first frame on screen
+//    within FIRST_FRAME_BUDGET ms, the scrub responding to a scroll, the whole film arriving, and no failure mode.
+//    Set HERO_URL=https://ryuproductions.co/ to run the browser check against the live site instead of the repo.
+//
+// Exit code 1 and a plain message on any failure, so CI goes red and GitHub sends a notification.
+
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { chromium } from 'playwright';
+
+const FIRST_FRAME_BUDGET = 2500;   // ms, on a throttled 20 Mbps line
+const SCRUB_BUDGET = 1500;         // ms after a scroll for the film to have moved
+const FULL_LOAD_BUDGET = 60000;    // ms for the whole film on that line
+const THROTTLE_MBPS = 20;
+
+const root = process.cwd();
+const failures = [];
+const fail = m => { failures.push(m); console.error('FAIL ' + m); };
+const ok = m => console.log('ok   ' + m);
+
+// ---------- 1. static ----------
+const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
+const urls = html.match(/VIDEO_URL = HDR_OK \? '([^']+)' : '([^']+)'/);
+const bytes = html.match(/VIDEO_BYTES = HDR_OK \? (\d+) : (\d+)/);
+if (!urls || !bytes) fail('index.html no longer declares VIDEO_URL / VIDEO_BYTES the way this check expects');
+if (!/MediaSource\.isTypeSupported\(VIDEO_MIME\)/.test(html)) fail('index.html no longer streams the hero through MediaSource');
+if (!/FIRST_FRAME_LIMIT/.test(html)) fail('index.html lost the first-frame safeguard');
+
+function boxes(buf) {
+  const out = []; let i = 0;
+  while (i + 8 <= buf.length) {
+    let n = buf.readUInt32BE(i); const t = buf.toString('latin1', i + 4, i + 8);
+    if (n === 1) n = Number(buf.readBigUInt64BE(i + 8));
+    if (n < 8) break;
+    out.push({ t, n }); i += n;
+  }
+  return out;
+}
+if (urls && bytes) {
+  [[urls[1], +bytes[1], 'HDR'], [urls[2], +bytes[2], 'standard']].forEach(([rel, expect, label]) => {
+    const f = path.join(root, rel);
+    if (!fs.existsSync(f)) return fail(`${label} film missing: ${rel}`);
+    const size = fs.statSync(f).size;
+    if (size !== expect) fail(`${label} film is ${size} bytes but index.html expects ${expect}: update VIDEO_BYTES`);
+    const b = boxes(fs.readFileSync(f));
+    const types = b.map(x => x.t);
+    if (!(types[0] === 'ftyp' && types[1] === 'moov' && types[2] === 'moof')) return fail(`${label} film is not fragmented MP4 (boxes: ${types.slice(0, 4).join(',')}); re-run ffmpeg with -movflags frag_keyframe+empty_moov+default_base_moof`);
+    const firstFrag = b.slice(0, 4).reduce((a, x) => a + x.n, 0);
+    if (firstFrag > 1_000_000) fail(`${label} film: first fragment ends at ${firstFrag} bytes; the first frame would take too long to show`);
+    const moofs = types.filter(t => t === 'moof').length;
+    if (moofs < 20) fail(`${label} film has only ${moofs} fragments; scrubbing would be coarse`);
+    ok(`${label} film ${rel}: fragmented, first frame within ${firstFrag} bytes, ${moofs} fragments, ${size} bytes`);
+  });
+}
+
+// ---------- 2. browser ----------
+async function serveRepo() {
+  const types = { '.html': 'text/html', '.mp4': 'video/mp4', '.jpg': 'image/jpeg', '.png': 'image/png', '.otf': 'font/otf', '.js': 'text/javascript', '.css': 'text/css' };
+  const srv = http.createServer((req, res) => {
+    const p = path.join(root, decodeURIComponent(new URL(req.url, 'http://x').pathname).replace(/^\/$/, '/index.html'));
+    if (!p.startsWith(root) || !fs.existsSync(p) || fs.statSync(p).isDirectory()) { res.writeHead(404); return res.end(); }
+    res.writeHead(200, { 'Content-Type': types[path.extname(p)] || 'application/octet-stream', 'Content-Length': fs.statSync(p).size });
+    fs.createReadStream(p).pipe(res);
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  return { srv, url: `http://127.0.0.1:${srv.address().port}/` };
+}
+
+async function browserCheck() {
+  let local = null;
+  const url = process.env.HERO_URL || (local = await serveRepo()).url;
+  const browser = await chromium.launch({ channel: process.env.HERO_CHANNEL || 'chrome' }).catch(() => chromium.launch());
+  try {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+    const page = await ctx.newPage();
+    const cdp = await ctx.newCDPSession(page);
+    await cdp.send('Network.enable');
+    await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 40, downloadThroughput: THROTTLE_MBPS * 1024 * 1024 / 8, uploadThroughput: 1e6 });
+    const errors = [];
+    page.on('pageerror', e => errors.push(String(e)));
+    page.on('console', m => { if (m.type() === 'error' && !/fonts\.g|ERR_TUNNEL|net::ERR/.test(m.text())) errors.push(m.text()); });
+
+    const t0 = Date.now();
+    await page.goto(url, { waitUntil: 'domcontentloaded' });
+    const stageState = () => page.evaluate(() => {
+      const c = document.getElementById('stage').classList, v = document.getElementById('hero'), b = v.buffered;
+      return { ready: c.contains('video-ready'), loaded: c.contains('video-loaded'), failed: c.contains('video-failed'), t: v.currentTime, buf: b.length ? b.end(b.length - 1) : 0, health: window.__heroHealth };
+    });
+    const scrubOn = await page.evaluate(() => !document.querySelector('.stage') || getComputedStyle(document.querySelector('.stage')).display !== 'none');
+    if (!scrubOn) { fail('the scrolling header is not active at desktop size'); return; }
+
+    await page.waitForFunction(() => { const c = document.getElementById('stage').classList; return c.contains('video-ready') || c.contains('video-failed'); }, null, { timeout: FIRST_FRAME_BUDGET + 4000 }).catch(() => {});
+    const first = Date.now() - t0; let st = await stageState();
+    if (st.failed) fail(`header fell back to its still form: ${st.health && st.health.outcome}`);
+    else if (!st.ready) fail(`first frame not on screen after ${first} ms (budget ${FIRST_FRAME_BUDGET})`);
+    else if (first > FIRST_FRAME_BUDGET) fail(`first frame took ${first} ms (budget ${FIRST_FRAME_BUDGET}) at ${THROTTLE_MBPS} Mbps`);
+    else ok(`first frame on screen after ${first} ms at ${THROTTLE_MBPS} Mbps`);
+
+    const range = await page.evaluate(() => document.querySelector('.hero').offsetHeight - innerHeight);
+    await page.evaluate(y => scrollTo(0, y), Math.round(range * 0.3));
+    await page.waitForTimeout(SCRUB_BUDGET);
+    st = await stageState();
+    if (st.t > 0.5) ok(`scrub responds: film at ${st.t.toFixed(2)} s after a scroll to 30%`);
+    else fail(`scrub did not respond: film still at ${st.t.toFixed(2)} s ${SCRUB_BUDGET} ms after a scroll (buffered ${st.buf.toFixed(2)} s)`);
+
+    await page.waitForFunction(() => { const c = document.getElementById('stage').classList; return c.contains('video-loaded') || c.contains('video-failed'); }, null, { timeout: FULL_LOAD_BUDGET }).catch(() => {});
+    st = await stageState();
+    if (st.loaded && !st.failed && st.health && st.health.outcome === 'ok') ok(`whole film arrived after ${Date.now() - t0} ms; outcome ${st.health.outcome}`);
+    else fail(`film did not fully arrive within ${FULL_LOAD_BUDGET} ms (outcome ${st.health && st.health.outcome}, buffered ${st.buf.toFixed(2)} s)`);
+    if (errors.length) fail('page errors: ' + errors.slice(0, 3).join(' | '));
+  } finally {
+    await browser.close();
+    if (local) local.srv.close();
+  }
+}
+
+if (process.argv.includes('--static')) {
+  // files only
+} else {
+  await browserCheck().catch(e => fail('browser check could not run: ' + (e && e.message || e)));
+}
+
+if (failures.length) { console.error(`\n${failures.length} problem(s) with the opening film.`); process.exit(1); }
+console.log('\nHero is healthy.');

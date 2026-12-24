@@ -622,6 +622,14 @@ const VIDEO_DUR = 53.72;  // both films run this long; lets the scrub map scroll
 // hundred KB and the scrubbable range grows as bytes arrive. Browsers without MediaSource for this codec get the
 // old path (whole file, then play).
 const MSE_OK = 'MediaSource' in window && MediaSource.isTypeSupported(VIDEO_MIME);
+// Safeguards. A visitor must never meet a header that looks broken: if the first frame is not showing within
+// FIRST_FRAME_LIMIT of the fetch starting, or the download goes quiet for STALL_LIMIT before that, the header
+// settles into its still-image form (poster + captions, no spinner) instead of waiting. A stall after the first
+// frame keeps what has arrived scrubbable and simply stops there. Timings are kept in window.__heroHealth and
+// logged once, so the problem can be read off the console (and checked by scripts/check-hero.mjs in CI).
+const FIRST_FRAME_LIMIT = 6000, STALL_LIMIT = 10000, SEEK_LIMIT = 1500;
+const health = window.__heroHealth = { mode: MSE_OK ? 'stream' : 'whole', t0: 0, firstFrameMs: null, loadedMs: null, bytes: 0, stalls: 0, seekResets: 0, outcome: 'pending' };
+function heroReport(outcome){ if (health.outcome !== 'pending') return; health.outcome = outcome; console.info('[hero] ' + outcome, JSON.stringify(health)); }
 const VIDEO_END = 0.9;   // fraction of the scroll at which the film reaches its last frame (below 1 holds the last frame)
 const dur = () => (isFinite(video.duration) && video.duration > 0) ? video.duration : VIDEO_DUR;
 const videoTime = p => Math.min(1, p / VIDEO_END) * dur();
@@ -642,8 +650,10 @@ function requestSeek(t){
   if (seekBusy) { pendingTime = t; return; }
   if (Math.abs(video.currentTime - t) < 0.001) return;
   seekBusy = true; video.currentTime = t;
+  clearTimeout(seekTimer); seekTimer = setTimeout(() => { if (seekBusy) { seekBusy = false; health.seekResets++; if (pendingTime !== null) { const u = pendingTime; pendingTime = null; requestSeek(u); } } }, SEEK_LIMIT);
 }
-video.addEventListener('seeked', () => { seekBusy = false; if (pendingTime !== null) { const t = pendingTime; pendingTime = null; requestSeek(t); } });
+let seekTimer = 0;
+video.addEventListener('seeked', () => { clearTimeout(seekTimer); seekBusy = false; if (pendingTime !== null) { const t = pendingTime; pendingTime = null; requestSeek(t); } });
 video.addEventListener('error', () => { seekBusy = false; pendingTime = null; failVideo(); });
 
 function updateCaptions(p, now){
@@ -685,12 +695,15 @@ function initHeroOnce(){
   startFetch();   // the film is the page's main asset: start it at once, the poster loads alongside
 }
 function showVideoWhenReady(){
-  const show = () => { requestSeek(Math.min(videoTime(heroProgress()), dur() - 0.05)); stage.classList.add('video-ready'); };
+  const show = () => { if (health.firstFrameMs === null) health.firstFrameMs = Math.round(performance.now() - health.t0); requestSeek(Math.min(videoTime(heroProgress()), dur() - 0.05)); stage.classList.add('video-ready'); };
   if (video.readyState >= 2) show(); else video.addEventListener('loadeddata', show, { once: true });
 }
 async function loadHero(){
   if (location.protocol === 'file:') throw new Error('file protocol');
-  const ctrl = new AbortController(); let watchdog = setTimeout(() => ctrl.abort(), 20000);
+  health.t0 = performance.now();
+  const ctrl = new AbortController(); let watchdog = setTimeout(() => ctrl.abort(), STALL_LIMIT);
+  // First-frame budget: past it, stop waiting and give the visitor the still header.
+  const firstFrameTimer = setTimeout(() => { if (!stage.classList.contains('video-ready')) { ctrl.abort(); failVideo('first frame late'); } }, FIRST_FRAME_LIMIT);
   const res = await fetch(VIDEO_URL, { priority: 'high', signal: ctrl.signal });
   if (!res.ok || !res.body) throw new Error('fetch failed');
   const total = Number(res.headers.get('Content-Length')) || VIDEO_BYTES;
@@ -719,24 +732,34 @@ async function loadHero(){
 
   const reader = res.body.getReader(); const chunks = []; let got = 0, lastRing = 0;
   for (;;) {
-    const { done, value } = await reader.read(); if (done) break;
-    clearTimeout(watchdog); watchdog = setTimeout(() => ctrl.abort(), 20000);
-    chunks.push(value); got += value.length;
+    let step;
+    try { step = await reader.read(); }
+    catch (e) {
+      // The download went quiet. With frames already on screen, keep them and stop here; otherwise fall to the still header.
+      health.stalls++;
+      if (mse && stage.classList.contains('video-ready')) { fetchDone = true; finish(); ring.style.setProperty('--ld', 0); stage.classList.add('video-loaded'); clearTimeout(firstFrameTimer); heroReport('partial'); return; }
+      throw e;
+    }
+    const { done, value } = step; if (done) break;
+    clearTimeout(watchdog); watchdog = setTimeout(() => ctrl.abort(), STALL_LIMIT);
+    chunks.push(value); got += value.length; health.bytes = got;
     if (mse) { queue.push(value); pump(); }
     const frac = Math.min(1, got / total); const now = performance.now();
     if (now - lastRing > 100 || frac === 1) { lastRing = now; ring.style.setProperty('--ld', Math.round(126 * (1 - frac))); }
   }
-  clearTimeout(watchdog); ring.style.setProperty('--ld', 0); fetchDone = true;
-  if (mse) { finish(); stage.classList.add('video-loaded'); return; }
+  clearTimeout(watchdog); clearTimeout(firstFrameTimer); ring.style.setProperty('--ld', 0); fetchDone = true;
+  health.loadedMs = Math.round(performance.now() - health.t0);
+  if (mse) { finish(); stage.classList.add('video-loaded'); heroReport('ok'); return; }
 
   // Whole-file path (no MediaSource for this codec, or it failed part way).
   video.src = URL.createObjectURL(new Blob(chunks, { type: 'video/mp4' })); video.load();
   showVideoWhenReady();
-  stage.classList.add('video-loaded');
+  stage.classList.add('video-loaded'); heroReport('ok');
 }
-function failVideo(){
+function failVideo(reason){
   if (stage.classList.contains('video-failed')) return;
   stage.classList.add('video-failed');
+  heroReport('still (' + (typeof reason === 'string' ? reason : (reason && reason.message) || 'error') + ')');
   const c = document.createElement('div'); c.className = 'chev'; c.setAttribute('aria-hidden', 'true');
   c.innerHTML = '<svg viewBox="0 0 34 34" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M9 14l8 8 8-8"/></svg>';
   ring.replaceWith(c);
