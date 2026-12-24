@@ -365,6 +365,9 @@ footer .small{margin-top:14px;font-size:14px}
   .band.center h2{font-size:clamp(18px,5.4vw,24px)}
   .band .btn{padding:13px 16px;font-size:12px}
   .mark.tl,.mark.tr{top:72px}
+  .env .glow{display:none}
+  .band[data-fx="blur"] .soft{display:none}
+  .band::before{display:none}
 }
 
 /* ---------- the static-hero gates (must match the JS list exactly), plus html.hero-static set by the page ---------- */
@@ -759,7 +762,9 @@ function decodeFrame(i){
   if (FR.cache.has(i) || FR.decoding.has(i) || !FR.avail[i]) return;
   FR.decoding.add(i);
   const blob = new Blob([FR.buf.subarray(FR.offs[i], FR.offs[i] + FR.sizeOf[i])], { type: FR.hdr.type });
+  const d0 = DEBUG ? performance.now() : 0;
   createImageBitmap(blob).then(bm => {
+    if (DEBUG) dbgDecodeMs.push(performance.now() - d0);
     FR.decoding.delete(i); FR.cache.set(i, bm); FR.lru.push(i);
     while (FR.lru.length > FR_CACHE) { const old = FR.lru.shift(); if (old !== FR.want && FR.cache.has(old)) { const b = FR.cache.get(old); if (b.close) b.close(); FR.cache.delete(old); } }
     if (i === FR.want) drawFrame(i);
@@ -773,6 +778,7 @@ function drawFrame(i){
   const ar = FR.hdr.w / FR.hdr.h; let dw = w, dh = w / ar; if (dh > h) { dh = h; dw = h * ar; }
   cx.setTransform(dpr, 0, 0, dpr, 0, 0); cx.clearRect(0, 0, w, h);
   cx.drawImage(bm, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  if (DEBUG) dbgDraws++;
   FR.shownIdx = i; spriteFrame = -1;   // the sprite will redraw if it is needed again
   if (!stage.classList.contains('video-ready')) stage.classList.add('video-ready', 'sprite-ready');
 }
@@ -857,7 +863,31 @@ function updateCaptions(p, now){
   else if (cueGone && p < 0.02 && !RM.matches) { cueGone = false; cue.classList.remove('gone'); }
 }
 
+/* ---------- diagnostics: add ?debug=1 to the address to see live numbers on the device ---------- */
+const DEBUG = new URLSearchParams(location.search).get('debug') === '1';
+let dbgEl = null, dbgScrolls = 0, dbgTicks = 0, dbgDraws = 0, dbgLast = 0, dbgDecodeMs = [], dbgTickMs = [];
+if (DEBUG) {
+  dbgEl = document.createElement('pre');
+  dbgEl.style.cssText = 'position:fixed;left:8px;top:70px;z-index:9999;margin:0;padding:8px 10px;background:rgba(0,0,0,.72);color:#9f9;font:11px/1.4 ui-monospace,Menlo,monospace;pointer-events:none;white-space:pre;border-radius:4px';
+  document.body.appendChild(dbgEl);
+  addEventListener('scroll', () => { dbgScrolls++; }, { passive: true });
+  setInterval(() => {
+    const h = health, dec = dbgDecodeMs.length ? (dbgDecodeMs.reduce((a, b) => a + b, 0) / dbgDecodeMs.length).toFixed(1) : '-';
+    const tk = dbgTickMs.length ? Math.max(...dbgTickMs).toFixed(1) : '-';
+    const ideal = videoTime(heroProgress());
+    dbgEl.textContent = [
+      `${navigator.userAgent.match(/iPhone|iPad|Android|Macintosh|Windows/) || 'device'} ${innerWidth}x${innerHeight} dpr ${devicePixelRatio}`,
+      `mode ${h.mode}  shows ${h.displayed || '-'}  outcome ${h.outcome}`,
+      `loaded ${Math.round((h.bytes || 0) / 1024)} KB  frames here ${FR.availCount || 0}/${FR.hdr ? FR.hdr.n : '?'}  decoded ${FR.cache.size}`,
+      `scroll events/s ${dbgScrolls}  ticks/s ${dbgTicks}  draws/s ${dbgDraws}`,
+      `finger at ${ideal.toFixed(2)}s  picture at ${(+h.displayedTime || 0).toFixed(2)}s  lag ${Math.abs(ideal - (+h.displayedTime || 0)).toFixed(2)}s`,
+      `decode avg ${dec} ms  tick max ${tk} ms  seek resets ${h.seekResets}`
+    ].join('\n');
+    dbgScrolls = 0; dbgTicks = 0; dbgDraws = 0; dbgDecodeMs = []; dbgTickMs = [];
+  }, 1000);
+}
 function tick(now){
+  const tickT0 = DEBUG ? performance.now() : 0;
   const dt = Math.min(100, now - (lastTick || now)); lastTick = now;
   if (loadK < 1) { if (!loadStart) loadStart = now; loadK = clamp((now - loadStart) / 1400, 0, 1); loadK = loadK * loadK * (3 - 2 * loadK); }
   const kk = COARSE ? 1 : 0.24;   // a finger expects 1:1; a wheel likes a little smoothing
@@ -867,6 +897,7 @@ function tick(now){
   if (rest) { rafId = null; lastTick = 0; } else rafId = requestAnimationFrame(tick);
   present(Math.min(videoTime(shown), dur() - 0.05));
   updateCaptions(shown, now);
+  if (DEBUG) { dbgTicks++; dbgTickMs.push(performance.now() - tickT0); }
 }
 function onScroll(){ target = heroProgress(); if (rafId === null && heroOnScreen) rafId = requestAnimationFrame(tick); }
 new IntersectionObserver(es => { heroOnScreen = es[0].isIntersecting; if (heroOnScreen) onScroll(); }, { threshold: 0 }).observe(hero);
